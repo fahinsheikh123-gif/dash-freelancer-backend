@@ -2,7 +2,7 @@
 import express from "express";
 import cors from "cors";
 import admin from "firebase-admin";
-import crypto from "node:crypto";
+import crypto from "crypto";
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -11,46 +11,43 @@ const ADMIN_UID = "AeoMzbPn4LX6VNgaJ9AzFnZJN9W2";
 const MIN_DEPOSIT = 100;
 const MIN_WITHDRAW = 120;
 
-const depositMethods = ["bkash", "nagad"];
-const withdrawMethods = ["bkash", "nagad", "rocket", "upay"];
-
-const methodNames = {
-  bkash: "বিকাশ",
-  nagad: "নগদ",
-  rocket: "রকেট",
-  upay: "উপায়"
-};
-
 app.use(cors());
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "10mb" }));
 
-// Firebase initialization
-try {
-  const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+// Firebase Admin initialization
+if (!admin.apps.length) {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
 
-  if (!admin.apps.length && serviceAccount) {
-    admin.initializeApp({
-      credential: admin.credential.cert(JSON.parse(serviceAccount))
-    });
-    console.log("Firebase Admin initialized");
-  } else if (!serviceAccount) {
-    console.error("FIREBASE_SERVICE_ACCOUNT_JSON is missing");
+  if (!raw) {
+    throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON is missing");
   }
-} catch (e) {
-  console.error("Firebase initialization failed:", e.message);
+
+  admin.initializeApp({
+    credential: admin.credential.cert(JSON.parse(raw))
+  });
 }
 
-const db = () => admin.firestore();
-const FV = admin.firestore.FieldValue;
+const db = admin.firestore();
+const FieldValue = admin.firestore.FieldValue;
 
-function checkFirebase(req, res, next) {
-  if (!admin.apps.length) {
-    return res.status(503).json({
-      success: false,
-      error: "Firebase backend is not configured"
-    });
-  }
-  next();
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
+function sendError(res, error, status = 400) {
+  return res.status(status).json({
+    success: false,
+    error: error?.message || String(error)
+  });
+}
+
+function clean(value, max = 500) {
+  return String(value ?? "").trim().slice(0, max);
+}
+
+function validAmount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 async function verifyUser(req, res, next) {
@@ -67,49 +64,40 @@ async function verifyUser(req, res, next) {
       });
     }
 
-    req.user = await admin.auth().verifyIdToken(token);
+    const decoded = await admin.auth().verifyIdToken(token);
+    req.user = decoded;
     next();
-  } catch (e) {
-    res.status(401).json({
+  } catch {
+    return res.status(401).json({
       success: false,
-      error: "Invalid login token"
+      error: "Invalid or expired login"
     });
   }
 }
 
-function verifyAdmin(req, res, next) {
-  verifyUser(req, res, () => {
-    if (req.user.uid !== ADMIN_UID) {
-      return res.status(403).json({
-        success: false,
-        error: "Admin access denied"
-      });
-    }
-    next();
-  });
+async function verifyAdmin(req, res, next) {
+  if (!req.user || req.user.uid !== ADMIN_UID) {
+    return res.status(403).json({
+      success: false,
+      error: "Admin access denied"
+    });
+  }
+  next();
 }
 
-const authUser = [checkFirebase, verifyUser];
-const authAdmin = [checkFirebase, verifyAdmin];
+const userAuth = [verifyUser];
+const adminAuth = [verifyUser, verifyAdmin];
 
-function fail(res, error, status = 400) {
-  return res.status(status).json({
-    success: false,
-    error
-  });
+function success(res, data = {}) {
+  return res.json({ success: true, ...data });
 }
 
-function validAmount(amount, minimum) {
-  return Number.isSafeInteger(amount) && amount >= minimum;
-}
+async function getSettings() {
+  const ref = db.collection("paymentSettings").doc("main");
+  const snap = await ref.get();
 
-function cleanText(value, max = 100) {
-  return typeof value === "string"
-    ? value.trim().slice(0, max)
-    : "";
-}
+  if (snap.exists) return snap.data();
 
-function defaultSettings() {
   return {
     depositMethods: {
       bkash: { enabled: false, number: "", type: "send_money" },
@@ -124,19 +112,27 @@ function defaultSettings() {
   };
 }
 
-function getSettingsRef() {
-  return db().collection("paymentSettings").doc("main");
+async function logAdminAction(req, action, details = {}) {
+  await db.collection("adminActivity").add({
+    adminUid: req.user.uid,
+    action,
+    details,
+    createdAt: FieldValue.serverTimestamp()
+  });
 }
 
-function getLedgerRef(id) {
-  return db().collection("transactions").doc(id);
+function requestData(snap) {
+  return { id: snap.id, ...snap.data() };
 }
 
-// Home
+// --------------------------------------------------
+// BASIC
+// --------------------------------------------------
+
 app.get("/", (req, res) => {
   res.json({
-    project: "DASH FREELANCER 2.0",
-    status: "Backend is running"
+    name: "DASH FREELANCER 2.0",
+    status: "Running"
   });
 });
 
@@ -144,554 +140,948 @@ app.get("/health", (req, res) => {
   res.json({ status: "OK" });
 });
 
-// Admin verification
-app.get("/admin/check", ...authAdmin, (req, res) => {
-  res.json({
-    success: true,
-    message: "Admin verified successfully"
-  });
+app.get("/admin/check", ...adminAuth, (req, res) => {
+  success(res, { verified: true, uid: req.user.uid });
 });
 
-// Firebase test
-app.get("/admin/firebase-test", ...authAdmin, async (req, res) => {
+app.get("/admin/firebase-test", ...adminAuth, async (req, res) => {
   try {
-    await db().collection("system").doc("connection").set({
-      status: "connected",
-      project: "DASH FREELANCER 2.0",
-      updatedAt: FV.serverTimestamp()
-    });
-
-    res.json({
-      success: true,
-      message: "Firestore connected"
-    });
+    await db.collection("system").doc("connectionTest").get();
+    success(res, { firebase: "connected" });
   } catch (e) {
-    fail(res, e.message, 500);
+    sendError(res, e, 500);
   }
 });
 
-// =====================================
+// --------------------------------------------------
 // PAYMENT SETTINGS
-// =====================================
+// --------------------------------------------------
 
-app.get("/user/payment-settings", ...authUser, async (req, res) => {
+app.get("/user/payment-settings", ...userAuth, async (req, res) => {
   try {
-    const snap = await getSettingsRef().get();
-    const settings = snap.exists ? snap.data() : defaultSettings();
-
-    const deposits = {};
-    const withdrawals = {};
-
-    for (const method of depositMethods) {
-      const item = settings.depositMethods?.[method];
-      if (item?.enabled && item.number) {
-        deposits[method] = {
-          enabled: true,
-          number: item.number,
-          type: item.type || "send_money"
-        };
-      }
-    }
-
-    for (const method of withdrawMethods) {
-      if (settings.withdrawalMethods?.[method]?.enabled) {
-        withdrawals[method] = { enabled: true };
-      }
-    }
-
-    res.json({
-      success: true,
-      minimumDeposit: MIN_DEPOSIT,
-      minimumWithdraw: MIN_WITHDRAW,
-      depositMethods: deposits,
-      withdrawalMethods: withdrawals
-    });
+    const settings = await getSettings();
+    success(res, { settings });
   } catch (e) {
-    fail(res, e.message, 500);
+    sendError(res, e, 500);
   }
 });
 
-app.get("/admin/payment-settings", ...authAdmin, async (req, res) => {
+app.get("/admin/payment-settings", ...adminAuth, async (req, res) => {
   try {
-    const snap = await getSettingsRef().get();
-
-    res.json({
-      success: true,
-      settings: snap.exists ? snap.data() : defaultSettings()
-    });
+    success(res, { settings: await getSettings() });
   } catch (e) {
-    fail(res, e.message, 500);
+    sendError(res, e, 500);
   }
 });
 
-app.put("/admin/payment-settings", ...authAdmin, async (req, res) => {
+app.put("/admin/payment-settings", ...adminAuth, async (req, res) => {
   try {
-    const input = req.body || {};
-    const deposits = {};
-    const withdrawals = {};
+    const body = req.body || {};
 
-    for (const method of depositMethods) {
-      const item = input.depositMethods?.[method] || {};
-      const type = item.type || "send_money";
+    await db.collection("paymentSettings").doc("main").set({
+      depositMethods: body.depositMethods || {},
+      withdrawalMethods: body.withdrawalMethods || {},
+      updatedAt: FieldValue.serverTimestamp(),
+      updatedBy: req.user.uid
+    }, { merge: true });
 
-      if (!["send_money", "cash_out"].includes(type)) {
-        return fail(res, "Invalid deposit payment type");
-      }
-
-      deposits[method] = {
-        enabled: item.enabled === true,
-        number: cleanText(item.number, 30),
-        type
-      };
-
-      if (deposits[method].enabled && !deposits[method].number) {
-        return fail(res, methodNames[method] + " number required");
-      }
-    }
-
-    for (const method of withdrawMethods) {
-      withdrawals[method] = {
-        enabled: input.withdrawalMethods?.[method]?.enabled === true
-      };
-    }
-
-    await getSettingsRef().set({
-      depositMethods: deposits,
-      withdrawalMethods: withdrawals,
-      updatedAt: FV.serverTimestamp()
-    });
-
-    res.json({
-      success: true,
-      message: "Payment settings updated"
-    });
+    await logAdminAction(req, "payment_settings_updated");
+    success(res);
   } catch (e) {
-    fail(res, e.message, 500);
+    sendError(res, e);
   }
 });
 
-// =====================================
-// USER DEPOSIT
-// =====================================
+// --------------------------------------------------
+// DEPOSIT
+// --------------------------------------------------
 
-app.post("/user/deposit", ...authUser, async (req, res) => {
+app.post("/user/deposit", ...userAuth, async (req, res) => {
   try {
-    const uid = req.user.uid;
-    const amount = req.body.amount;
-    const method = cleanText(req.body.method, 20).toLowerCase();
-    const senderNumber = cleanText(req.body.senderNumber, 30);
-    const transactionId = cleanText(req.body.transactionId, 80);
+    const amount = validAmount(req.body.amount);
+    const method = clean(req.body.method, 20).toLowerCase();
+    const senderNumber = clean(req.body.senderNumber, 30);
+    const transactionId = clean(req.body.transactionId, 100);
 
-    if (!validAmount(amount, MIN_DEPOSIT)) {
-      return fail(res, "Minimum deposit is ৳100");
+    if (amount < MIN_DEPOSIT) {
+      throw new Error("Minimum deposit is ৳100");
     }
 
-    if (!depositMethods.includes(method)) {
-      return fail(res, "Invalid payment method");
+    if (!["bkash", "nagad"].includes(method)) {
+      throw new Error("Invalid deposit method");
     }
 
     if (!senderNumber || !transactionId) {
-      return fail(res, "Sender number and Transaction ID required");
+      throw new Error("Sender number and Transaction ID required");
     }
 
-    const hash = crypto.createHash("sha256")
-      .update(transactionId.toUpperCase())
+    const settings = await getSettings();
+    const methodSettings = settings.depositMethods?.[method];
+
+    if (!methodSettings?.enabled) {
+      throw new Error("This deposit method is inactive");
+    }
+
+    const hash = crypto
+      .createHash("sha256")
+      .update(transactionId.toLowerCase())
       .digest("hex");
 
-    const claimRef = db().collection("paymentTransactionClaims").doc(hash);
-    const requestRef = db().collection("depositRequests").doc();
-    const ledgerRef = db().collection("transactions").doc();
-    const settingsRef = getSettingsRef();
+    const claimRef = db.collection("paymentTransactionClaims").doc(hash);
+    const requestRef = db.collection("depositRequests").doc();
 
-    await db().runTransaction(async tx => {
-      // All reads first
-      const claimSnap = await tx.get(claimRef);
-      const settingsSnap = await tx.get(settingsRef);
+    await db.runTransaction(async tx => {
+      const claim = await tx.get(claimRef);
 
-      if (claimSnap.exists) {
-        throw new Error("Transaction ID already used");
+      if (claim.exists) {
+        throw new Error("This Transaction ID has already been used");
       }
 
-      const payment = settingsSnap.data()?.depositMethods?.[method];
-
-      if (!payment?.enabled || !payment.number) {
-        throw new Error("This deposit method is unavailable");
-      }
-
-      // Writes after reads
       tx.create(claimRef, {
-        uid,
+        uid: req.user.uid,
         requestId: requestRef.id,
-        createdAt: FV.serverTimestamp()
+        createdAt: FieldValue.serverTimestamp()
       });
 
       tx.create(requestRef, {
-        uid,
+        uid: req.user.uid,
         amount,
         method,
-        methodName: methodNames[method],
-        paymentType: payment.type || "send_money",
-        receiverNumber: payment.number,
         senderNumber,
         transactionId,
-        ledgerId: ledgerRef.id,
         status: "pending",
-        createdAt: FV.serverTimestamp()
-      });
-
-      tx.create(ledgerRef, {
-        uid,
-        type: "deposit",
-        amount,
-        requestId: requestRef.id,
-        status: "pending",
-        createdAt: FV.serverTimestamp()
+        createdAt: FieldValue.serverTimestamp()
       });
     });
 
-    res.json({
-      success: true,
-      message: "Deposit request submitted",
-      requestId: requestRef.id
-    });
+    success(res, { requestId: requestRef.id });
   } catch (e) {
-    const duplicate = e.message.includes("already used");
-    fail(res, e.message, duplicate ? 409 : 400);
+    sendError(res, e);
   }
 });
 
-// =====================================
-// USER WITHDRAW
-// =====================================
+// --------------------------------------------------
+// WITHDRAW
+// --------------------------------------------------
 
-app.post("/user/withdraw", ...authUser, async (req, res) => {
+app.post("/user/withdraw", ...userAuth, async (req, res) => {
   try {
-    const uid = req.user.uid;
-    const amount = req.body.amount;
-    const method = cleanText(req.body.method, 20).toLowerCase();
-    const accountNumber = cleanText(req.body.accountNumber, 30);
+    const amount = validAmount(req.body.amount);
+    const method = clean(req.body.method, 20).toLowerCase();
+    const accountNumber = clean(req.body.accountNumber, 40);
 
-    if (!validAmount(amount, MIN_WITHDRAW)) {
-      return fail(res, "Minimum withdrawal is ৳120");
+    if (amount < MIN_WITHDRAW) {
+      throw new Error("Minimum withdrawal is ৳120");
     }
 
-    if (!withdrawMethods.includes(method)) {
-      return fail(res, "Invalid withdrawal method");
+    if (!["bkash", "nagad", "rocket", "upay"].includes(method)) {
+      throw new Error("Invalid withdrawal method");
     }
 
     if (!accountNumber) {
-      return fail(res, "Your payment number is required");
+      throw new Error("Account number required");
     }
 
-    const userRef = db().collection("users").doc(uid);
-    const requestRef = db().collection("withdrawRequests").doc();
-    const ledgerRef = db().collection("transactions").doc();
-    const settingsRef = getSettingsRef();
+    const settings = await getSettings();
 
-    await db().runTransaction(async tx => {
-      // All reads first
-      const settingsSnap = await tx.get(settingsRef);
+    if (!settings.withdrawalMethods?.[method]?.enabled) {
+      throw new Error("This withdrawal method is inactive");
+    }
+
+    const userRef = db.collection("users").doc(req.user.uid);
+    const requestRef = db.collection("withdrawRequests").doc();
+
+    await db.runTransaction(async tx => {
       const userSnap = await tx.get(userRef);
 
-      if (!settingsSnap.data()?.withdrawalMethods?.[method]?.enabled) {
-        throw new Error("This withdrawal method is unavailable");
-      }
-
-      if (!userSnap.exists) {
-        throw new Error("User account not found");
-      }
+      if (!userSnap.exists) throw new Error("User profile not found");
 
       const balance = Number(userSnap.data().walletBalance || 0);
 
-      if (!Number.isSafeInteger(balance) || balance < amount) {
-        throw new Error("Insufficient wallet balance");
+      if (balance < amount) {
+        throw new Error("Insufficient balance");
       }
 
-      // Writes after reads
       tx.update(userRef, {
         walletBalance: balance - amount
       });
 
       tx.create(requestRef, {
-        uid,
+        uid: req.user.uid,
         amount,
         method,
-        methodName: methodNames[method],
         accountNumber,
-        ledgerId: ledgerRef.id,
         status: "pending",
-        createdAt: FV.serverTimestamp()
+        createdAt: FieldValue.serverTimestamp()
       });
 
-      tx.create(ledgerRef, {
-        uid,
-        type: "withdraw",
+      tx.create(db.collection("transactions").doc(), {
+        uid: req.user.uid,
+        type: "withdrawal",
         amount,
-        requestId: requestRef.id,
         status: "pending",
-        createdAt: FV.serverTimestamp()
+        requestId: requestRef.id,
+        createdAt: FieldValue.serverTimestamp()
       });
     });
 
-    res.json({
-      success: true,
-      message: "Withdrawal request submitted",
-      requestId: requestRef.id
-    });
+    success(res, { requestId: requestRef.id });
   } catch (e) {
-    fail(res, e.message, 400);
+    sendError(res, e);
   }
 });
 
-// =====================================
+// --------------------------------------------------
 // USER HISTORY
-// =====================================
+// --------------------------------------------------
 
-app.get("/user/history", ...authUser, async (req, res) => {
+app.get("/user/history", ...userAuth, async (req, res) => {
   try {
-    const snap = await db().collection("transactions")
+    const snap = await db.collection("transactions")
       .where("uid", "==", req.user.uid)
       .limit(100)
       .get();
 
-    const history = snap.docs.map(d => ({
-      id: d.id,
-      ...d.data()
-    }));
-
-    history.sort((a, b) =>
-      (b.createdAt?.toMillis?.() || 0) -
-      (a.createdAt?.toMillis?.() || 0)
+    const transactions = snap.docs.map(requestData);
+    transactions.sort((a, b) =>
+      (b.createdAt?._seconds || 0) - (a.createdAt?._seconds || 0)
     );
 
-    res.json({ success: true, history });
+    success(res, { transactions });
   } catch (e) {
-    fail(res, e.message, 500);
+    sendError(res, e, 500);
   }
 });
 
-// =====================================
-// ADMIN REQUEST LISTS
-// =====================================
+// --------------------------------------------------
+// ADMIN DEPOSIT / WITHDRAW LIST
+// --------------------------------------------------
 
-app.get("/admin/deposits", ...authAdmin, async (req, res) => {
+app.get("/admin/deposits", ...adminAuth, async (req, res) => {
   try {
-    const snap = await db().collection("depositRequests")
-      .where("status", "==", "pending")
-      .limit(100)
+    const snap = await db.collection("depositRequests")
+      .limit(200)
       .get();
 
-    res.json({
-      success: true,
-      requests: snap.docs.map(d => ({ id: d.id, ...d.data() }))
-    });
+    const requests = snap.docs.map(requestData)
+      .sort((a, b) =>
+        (b.createdAt?._seconds || 0) - (a.createdAt?._seconds || 0)
+      );
+
+    success(res, { requests });
   } catch (e) {
-    fail(res, e.message, 500);
+    sendError(res, e, 500);
   }
 });
 
-app.get("/admin/withdrawals", ...authAdmin, async (req, res) => {
+app.get("/admin/withdrawals", ...adminAuth, async (req, res) => {
   try {
-    const snap = await db().collection("withdrawRequests")
-      .where("status", "==", "pending")
-      .limit(100)
+    const snap = await db.collection("withdrawRequests")
+      .limit(200)
       .get();
 
-    res.json({
-      success: true,
-      requests: snap.docs.map(d => ({ id: d.id, ...d.data() }))
-    });
+    const requests = snap.docs.map(requestData)
+      .sort((a, b) =>
+        (b.createdAt?._seconds || 0) - (a.createdAt?._seconds || 0)
+      );
+
+    success(res, { requests });
   } catch (e) {
-    fail(res, e.message, 500);
+    sendError(res, e, 500);
   }
 });
 
-// =====================================
-// ADMIN APPROVE / REJECT DEPOSIT
-// =====================================
+// --------------------------------------------------
+// APPROVE / REJECT DEPOSIT
+// --------------------------------------------------
 
-app.post("/admin/deposits/:id/approve", ...authAdmin, async (req, res) => {
+app.post("/admin/deposits/:id/approve", ...adminAuth, async (req, res) => {
   try {
-    const requestRef = db().collection("depositRequests").doc(req.params.id);
+    const ref = db.collection("depositRequests").doc(req.params.id);
 
-    await db().runTransaction(async tx => {
-      // All reads first
-      const requestSnap = await tx.get(requestRef);
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
 
-      if (!requestSnap.exists) throw new Error("Deposit not found");
+      if (!snap.exists) throw new Error("Deposit request not found");
 
-      const data = requestSnap.data();
-
+      const data = snap.data();
       if (data.status !== "pending") {
         throw new Error("Request already processed");
       }
 
-      if (!Number.isSafeInteger(data.amount) || data.amount < MIN_DEPOSIT) {
-        throw new Error("Invalid deposit amount");
-      }
-
-      const userRef = db().collection("users").doc(data.uid);
-      const ledgerRef = getLedgerRef(data.ledgerId);
-
+      const userRef = db.collection("users").doc(data.uid);
       const userSnap = await tx.get(userRef);
-      const ledgerSnap = await tx.get(ledgerRef);
 
       if (!userSnap.exists) throw new Error("User not found");
-      if (!ledgerSnap.exists) throw new Error("Transaction record not found");
 
       const balance = Number(userSnap.data().walletBalance || 0);
+      const amount = Number(data.amount);
 
-      // Writes after reads
-      tx.update(userRef, {
-        walletBalance: balance + data.amount
-      });
-
-      tx.update(requestRef, {
+      tx.update(userRef, { walletBalance: balance + amount });
+      tx.update(ref, {
         status: "approved",
-        processedAt: FV.serverTimestamp(),
+        processedAt: FieldValue.serverTimestamp(),
         processedBy: req.user.uid
       });
 
-      tx.update(ledgerRef, { status: "approved" });
-    });
-
-    res.json({ success: true, message: "Deposit approved" });
-  } catch (e) {
-    fail(res, e.message, 400);
-  }
-});
-
-app.post("/admin/deposits/:id/reject", ...authAdmin, async (req, res) => {
-  try {
-    const requestRef = db().collection("depositRequests").doc(req.params.id);
-
-    await db().runTransaction(async tx => {
-      const requestSnap = await tx.get(requestRef);
-
-      if (!requestSnap.exists) throw new Error("Deposit not found");
-
-      const data = requestSnap.data();
-
-      if (data.status !== "pending") {
-        throw new Error("Request already processed");
-      }
-
-      const ledgerRef = getLedgerRef(data.ledgerId);
-      const ledgerSnap = await tx.get(ledgerRef);
-
-      if (!ledgerSnap.exists) throw new Error("Transaction record not found");
-
-      tx.update(requestRef, {
-        status: "rejected",
-        processedAt: FV.serverTimestamp(),
-        processedBy: req.user.uid,
-        rejectReason: cleanText(req.body.reason, 200)
-      });
-
-      tx.update(ledgerRef, { status: "rejected" });
-    });
-
-    res.json({ success: true, message: "Deposit rejected" });
-  } catch (e) {
-    fail(res, e.message, 400);
-  }
-});
-
-// =====================================
-// ADMIN APPROVE / REJECT WITHDRAW
-// =====================================
-
-app.post("/admin/withdrawals/:id/approve", ...authAdmin, async (req, res) => {
-  try {
-    const requestRef = db().collection("withdrawRequests").doc(req.params.id);
-
-    await db().runTransaction(async tx => {
-      const requestSnap = await tx.get(requestRef);
-
-      if (!requestSnap.exists) throw new Error("Withdrawal not found");
-
-      const data = requestSnap.data();
-
-      if (data.status !== "pending") {
-        throw new Error("Request already processed");
-      }
-
-      const ledgerRef = getLedgerRef(data.ledgerId);
-      const ledgerSnap = await tx.get(ledgerRef);
-
-      if (!ledgerSnap.exists) throw new Error("Transaction record not found");
-
-      tx.update(requestRef, {
+      tx.create(db.collection("transactions").doc(), {
+        uid: data.uid,
+        type: "deposit",
+        amount,
         status: "approved",
-        processedAt: FV.serverTimestamp(),
+        requestId: ref.id,
+        createdAt: FieldValue.serverTimestamp()
+      });
+    });
+
+    await logAdminAction(req, "deposit_approved", {
+      requestId: req.params.id
+    });
+
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.post("/admin/deposits/:id/reject", ...adminAuth, async (req, res) => {
+  try {
+    const ref = db.collection("depositRequests").doc(req.params.id);
+
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+
+      if (!snap.exists) throw new Error("Deposit request not found");
+      if (snap.data().status !== "pending") {
+        throw new Error("Request already processed");
+      }
+
+      tx.update(ref, {
+        status: "rejected",
+        reason: clean(req.body.reason, 300),
+        processedAt: FieldValue.serverTimestamp(),
+        processedBy: req.user.uid
+      });
+    });
+
+    await logAdminAction(req, "deposit_rejected", {
+      requestId: req.params.id
+    });
+
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// --------------------------------------------------
+// APPROVE / REJECT WITHDRAW
+// --------------------------------------------------
+
+app.post("/admin/withdrawals/:id/approve", ...adminAuth, async (req, res) => {
+  try {
+    const ref = db.collection("withdrawRequests").doc(req.params.id);
+
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+
+      if (!snap.exists) throw new Error("Withdrawal request not found");
+      if (snap.data().status !== "pending") {
+        throw new Error("Request already processed");
+      }
+
+      tx.update(ref, {
+        status: "approved",
+        processedAt: FieldValue.serverTimestamp(),
         processedBy: req.user.uid
       });
 
-      tx.update(ledgerRef, { status: "approved" });
+      tx.create(db.collection("transactions").doc(), {
+        uid: snap.data().uid,
+        type: "withdrawal",
+        amount: Number(snap.data().amount),
+        status: "approved",
+        requestId: ref.id,
+        createdAt: FieldValue.serverTimestamp()
+      });
     });
 
-    res.json({ success: true, message: "Withdrawal approved" });
+    await logAdminAction(req, "withdrawal_approved", {
+      requestId: req.params.id
+    });
+
+    success(res);
   } catch (e) {
-    fail(res, e.message, 400);
+    sendError(res, e);
   }
 });
 
-app.post("/admin/withdrawals/:id/reject", ...authAdmin, async (req, res) => {
+app.post("/admin/withdrawals/:id/reject", ...adminAuth, async (req, res) => {
   try {
-    const requestRef = db().collection("withdrawRequests").doc(req.params.id);
+    const ref = db.collection("withdrawRequests").doc(req.params.id);
 
-    await db().runTransaction(async tx => {
-      // All reads first
-      const requestSnap = await tx.get(requestRef);
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
 
-      if (!requestSnap.exists) throw new Error("Withdrawal not found");
+      if (!snap.exists) throw new Error("Withdrawal request not found");
 
-      const data = requestSnap.data();
-
+      const data = snap.data();
       if (data.status !== "pending") {
         throw new Error("Request already processed");
       }
 
-      if (!Number.isSafeInteger(data.amount) || data.amount < MIN_WITHDRAW) {
-        throw new Error("Invalid withdrawal amount");
-      }
-
-      const userRef = db().collection("users").doc(data.uid);
-      const ledgerRef = getLedgerRef(data.ledgerId);
-
+      const userRef = db.collection("users").doc(data.uid);
       const userSnap = await tx.get(userRef);
-      const ledgerSnap = await tx.get(ledgerRef);
 
       if (!userSnap.exists) throw new Error("User not found");
-      if (!ledgerSnap.exists) throw new Error("Transaction record not found");
 
       const balance = Number(userSnap.data().walletBalance || 0);
 
-      // Writes after reads
       tx.update(userRef, {
-        walletBalance: balance + data.amount
+        walletBalance: balance + Number(data.amount)
       });
 
-      tx.update(requestRef, {
+      tx.update(ref, {
         status: "rejected",
-        processedAt: FV.serverTimestamp(),
-        processedBy: req.user.uid,
-        rejectReason: cleanText(req.body.reason, 200)
+        reason: clean(req.body.reason, 300),
+        processedAt: FieldValue.serverTimestamp(),
+        processedBy: req.user.uid
       });
 
-      tx.update(ledgerRef, { status: "rejected" });
+      tx.create(db.collection("transactions").doc(), {
+        uid: data.uid,
+        type: "withdrawal_refund",
+        amount: Number(data.amount),
+        status: "approved",
+        requestId: ref.id,
+        createdAt: FieldValue.serverTimestamp()
+      });
     });
 
-    res.json({
-      success: true,
-      message: "Withdrawal rejected; balance refunded"
+    await logAdminAction(req, "withdrawal_rejected", {
+      requestId: req.params.id
     });
+
+    success(res);
   } catch (e) {
-    fail(res, e.message, 400);
+    sendError(res, e);
   }
 });
 
-// Start server
+// --------------------------------------------------
+// ADMIN DASHBOARD
+// --------------------------------------------------
+
+app.get("/admin/dashboard", ...adminAuth, async (req, res) => {
+  try {
+    const [users, deposits, withdrawals] = await Promise.all([
+      db.collection("users").get(),
+      db.collection("depositRequests").get(),
+      db.collection("withdrawRequests").get()
+    ]);
+
+    let totalBalance = 0;
+    let activeUsers = 0;
+
+    users.docs.forEach(doc => {
+      const u = doc.data();
+      totalBalance += Number(u.walletBalance || 0);
+      if (u.status !== "blocked") activeUsers++;
+    });
+
+    const pendingDeposits = deposits.docs.filter(
+      d => d.data().status === "pending"
+    ).length;
+
+    const pendingWithdrawals = withdrawals.docs.filter(
+      d => d.data().status === "pending"
+    ).length;
+
+    success(res, {
+      totalUsers: users.size,
+      activeUsers,
+      blockedUsers: users.size - activeUsers,
+      totalBalance,
+      pendingDeposits,
+      pendingWithdrawals
+    });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+// --------------------------------------------------
+// USER MANAGEMENT
+// --------------------------------------------------
+
+app.get("/admin/users", ...adminAuth, async (req, res) => {
+  try {
+    const search = clean(req.query.search, 100).toLowerCase();
+    const snap = await db.collection("users").limit(300).get();
+
+    let users = snap.docs.map(requestData);
+
+    if (search) {
+      users = users.filter(u =>
+        [u.fullName, u.username, u.email, u.phone, u.uid]
+          .some(v => String(v || "").toLowerCase().includes(search))
+      );
+    }
+
+    success(res, { users });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+app.post("/admin/users/:uid/balance", ...adminAuth, async (req, res) => {
+  try {
+    const amount = Number(req.body.amount);
+    const action = clean(req.body.action, 10);
+    const note = clean(req.body.note, 300);
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error("Invalid amount");
+    }
+
+    if (!["add", "deduct"].includes(action)) {
+      throw new Error("Action must be add or deduct");
+    }
+
+    const ref = db.collection("users").doc(req.params.uid);
+
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new Error("User not found");
+
+      const oldBalance = Number(snap.data().walletBalance || 0);
+      const newBalance = action === "add"
+        ? oldBalance + amount
+        : oldBalance - amount;
+
+      if (newBalance < 0) throw new Error("Insufficient user balance");
+
+      tx.update(ref, { walletBalance: newBalance });
+
+      tx.create(db.collection("transactions").doc(), {
+        uid: req.params.uid,
+        type: action === "add" ? "admin_credit" : "admin_debit",
+        amount,
+        status: "approved",
+        note,
+        adminUid: req.user.uid,
+        createdAt: FieldValue.serverTimestamp()
+      });
+    });
+
+    await logAdminAction(req, "user_balance_changed", {
+      uid: req.params.uid, amount, action
+    });
+
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.post("/admin/users/:uid/status", ...adminAuth, async (req, res) => {
+  try {
+    const status = clean(req.body.status, 20);
+
+    if (!["active", "blocked"].includes(status)) {
+      throw new Error("Status must be active or blocked");
+    }
+
+    await db.collection("users").doc(req.params.uid).update({
+      status,
+      updatedAt: FieldValue.serverTimestamp()
+    });
+
+    await logAdminAction(req, "user_status_changed", {
+      uid: req.params.uid, status
+    });
+
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// --------------------------------------------------
+// SLOT MANAGEMENT
+// --------------------------------------------------
+
+const SLOT_NAMES = [
+  "referral",
+  "task",
+  "business",
+  "course",
+  "monthlySalary"
+];
+
+app.get("/user/slots", ...userAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("users").doc(req.user.uid).get();
+    if (!snap.exists) throw new Error("User not found");
+
+    const slots = snap.data().slots || {};
+    success(res, { slots });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.get("/admin/slots", ...adminAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("slotSettings").doc("main").get();
+    success(res, {
+      slots: snap.exists ? snap.data() : {}
+    });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+app.put("/admin/slots/:slot", ...adminAuth, async (req, res) => {
+  try {
+    const slot = req.params.slot;
+    const status = clean(req.body.status, 20);
+
+    if (!SLOT_NAMES.includes(slot)) throw new Error("Invalid slot");
+    if (!["active", "inactive", "comingSoon"].includes(status)) {
+      throw new Error("Invalid slot status");
+    }
+
+    await db.collection("slotSettings").doc("main").set({
+      [slot]: {
+        status,
+        updatedAt: FieldValue.serverTimestamp()
+      }
+    }, { merge: true });
+
+    await logAdminAction(req, "slot_status_changed", {
+      slot, status
+    });
+
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// --------------------------------------------------
+// TASKS
+// --------------------------------------------------
+
+app.get("/user/tasks", ...userAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("tasks")
+      .where("enabled", "==", true)
+      .limit(100)
+      .get();
+
+    success(res, { tasks: snap.docs.map(requestData) });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+app.get("/admin/tasks", ...adminAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("tasks").limit(200).get();
+    success(res, { tasks: snap.docs.map(requestData) });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+app.post("/admin/tasks", ...adminAuth, async (req, res) => {
+  try {
+    const title = clean(req.body.title, 150);
+    const url = clean(req.body.url, 1000);
+    const price = validAmount(req.body.price);
+
+    if (!title || !url || !price) {
+      throw new Error("Title, URL and price are required");
+    }
+
+    const ref = await db.collection("tasks").add({
+      title, url, price,
+      enabled: req.body.enabled !== false,
+      createdAt: FieldValue.serverTimestamp()
+    });
+
+    await logAdminAction(req, "task_created", { id: ref.id });
+    success(res, { id: ref.id });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.put("/admin/tasks/:id", ...adminAuth, async (req, res) => {
+  try {
+    const updates = {};
+    if (req.body.title !== undefined) updates.title = clean(req.body.title, 150);
+    if (req.body.url !== undefined) updates.url = clean(req.body.url, 1000);
+    if (req.body.price !== undefined) updates.price = validAmount(req.body.price);
+    if (req.body.enabled !== undefined) updates.enabled = !!req.body.enabled;
+
+    updates.updatedAt = FieldValue.serverTimestamp();
+
+    await db.collection("tasks").doc(req.params.id).update(updates);
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.delete("/admin/tasks/:id", ...adminAuth, async (req, res) => {
+  try {
+    await db.collection("tasks").doc(req.params.id).delete();
+    await logAdminAction(req, "task_deleted", { id: req.params.id });
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// --------------------------------------------------
+// BUSINESS PRODUCTS
+// --------------------------------------------------
+
+app.get("/user/products", ...userAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("products")
+      .where("enabled", "==", true)
+      .limit(100)
+      .get();
+
+    success(res, { products: snap.docs.map(requestData) });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+app.get("/admin/products", ...adminAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("products").limit(200).get();
+    success(res, { products: snap.docs.map(requestData) });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+app.post("/admin/products", ...adminAuth, async (req, res) => {
+  try {
+    const title = clean(req.body.title, 150);
+    const description = clean(req.body.description, 2000);
+    const price = validAmount(req.body.price);
+    const cost = validAmount(req.body.cost);
+    const imageUrl = clean(req.body.imageUrl, 2000);
+
+    if (!title || !price) throw new Error("Product title and price required");
+
+    const ref = await db.collection("products").add({
+      title,
+      description,
+      price,
+      cost,
+      imageUrl,
+      enabled: req.body.enabled !== false,
+      createdAt: FieldValue.serverTimestamp()
+    });
+
+    success(res, { id: ref.id });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.put("/admin/products/:id", ...adminAuth, async (req, res) => {
+  try {
+    const updates = {};
+    for (const key of ["title", "description", "imageUrl"]) {
+      if (req.body[key] !== undefined) {
+        updates[key] = clean(req.body[key], key === "description" ? 2000 : 2000);
+      }
+    }
+
+    for (const key of ["price", "cost"]) {
+      if (req.body[key] !== undefined) {
+        updates[key] = validAmount(req.body[key]);
+      }
+    }
+
+    if (req.body.enabled !== undefined) updates.enabled = !!req.body.enabled;
+    updates.updatedAt = FieldValue.serverTimestamp();
+
+    await db.collection("products").doc(req.params.id).update(updates);
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.delete("/admin/products/:id", ...adminAuth, async (req, res) => {
+  try {
+    await db.collection("products").doc(req.params.id).delete();
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// --------------------------------------------------
+// COURSES
+// --------------------------------------------------
+
+app.get("/user/courses", ...userAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("courses")
+      .where("enabled", "==", true)
+      .limit(100)
+      .get();
+
+    success(res, { courses: snap.docs.map(requestData) });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+app.get("/admin/courses", ...adminAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("courses").limit(200).get();
+    success(res, { courses: snap.docs.map(requestData) });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+app.post("/admin/courses", ...adminAuth, async (req, res) => {
+  try {
+    const title = clean(req.body.title, 150);
+    const description = clean(req.body.description, 2000);
+    const price = validAmount(req.body.price);
+    const imageUrl = clean(req.body.imageUrl, 2000);
+
+    if (!title || !price) throw new Error("Course title and price required");
+
+    const ref = await db.collection("courses").add({
+      title, description, price, imageUrl,
+      enabled: req.body.enabled !== false,
+      createdAt: FieldValue.serverTimestamp()
+    });
+
+    success(res, { id: ref.id });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.put("/admin/courses/:id", ...adminAuth, async (req, res) => {
+  try {
+    const updates = {};
+    for (const key of ["title", "description", "imageUrl"]) {
+      if (req.body[key] !== undefined) updates[key] = clean(req.body[key], 2000);
+    }
+    if (req.body.price !== undefined) updates.price = validAmount(req.body.price);
+    if (req.body.enabled !== undefined) updates.enabled = !!req.body.enabled;
+
+    updates.updatedAt = FieldValue.serverTimestamp();
+    await db.collection("courses").doc(req.params.id).update(updates);
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.delete("/admin/courses/:id", ...adminAuth, async (req, res) => {
+  try {
+    await db.collection("courses").doc(req.params.id).delete();
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// --------------------------------------------------
+// TELEGRAM SUPPORT
+// --------------------------------------------------
+
+app.get("/user/support", ...userAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("systemSettings").doc("support").get();
+    success(res, {
+      telegramUrl: snap.exists ? snap.data().telegramUrl || "" : ""
+    });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.get("/admin/support", ...adminAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("systemSettings").doc("support").get();
+    success(res, {
+      telegramUrl: snap.exists ? snap.data().telegramUrl || "" : ""
+    });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.put("/admin/support", ...adminAuth, async (req, res) => {
+  try {
+    const telegramUrl = clean(req.body.telegramUrl, 1000);
+
+    if (telegramUrl && !/^https:\/\/t\.me\//i.test(telegramUrl)) {
+      throw new Error("Telegram link must start with https://t.me/");
+    }
+
+    await db.collection("systemSettings").doc("support").set({
+      telegramUrl,
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+
+    await logAdminAction(req, "support_link_updated");
+    success(res);
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// --------------------------------------------------
+// ADMIN ACTIVITY
+// --------------------------------------------------
+
+app.get("/admin/activity", ...adminAuth, async (req, res) => {
+  try {
+    const snap = await db.collection("adminActivity")
+      .limit(100)
+      .get();
+
+    const activities = snap.docs.map(requestData)
+      .sort((a, b) =>
+        (b.createdAt?._seconds || 0) - (a.createdAt?._seconds || 0)
+      );
+
+    success(res, { activities });
+  } catch (e) {
+    sendError(res, e, 500);
+  }
+});
+
+// --------------------------------------------------
+// NOT FOUND / SERVER
+// --------------------------------------------------
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: "API route not found"
+  });
+});
+
 app.listen(PORT, () => {
-  console.log("DASH FREELANCER 2.0 Backend running on port " + PORT);
+  console.log(`DASH FREELANCER 2.0 backend running on port ${PORT}`);
 });

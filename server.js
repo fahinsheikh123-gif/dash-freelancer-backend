@@ -118,7 +118,7 @@ async function getSettings() {
   };
 }
 
-// SLOT MANAGEMENT - FIXED
+// SLOT MANAGEMENT
 const SLOT_NAMES = [
   "referral",
   "task",
@@ -126,6 +126,14 @@ const SLOT_NAMES = [
   "courseSale",
   "monthlySalary"
 ];
+
+// Fixed prices: client cannot change these prices
+const SLOT_PRICES = {
+  referral: 200,
+  task: 100,
+  business: 100,
+  courseSale: 100
+};
 
 const DEFAULT_SLOTS = {
   referral: { status: "comingSoon" },
@@ -141,13 +149,11 @@ function normalizeSlots(data = {}) {
   for (const name of SLOT_NAMES) {
     let value = data[name];
 
-    // পুরোনো course নাম থেকেও courseSale পড়বে
     if (name === "courseSale" && !value) {
       value = data.course;
     }
 
     let status = value?.status ?? value;
-
     status = String(status || "comingSoon").toLowerCase();
 
     if (["active", "enabled", "open", "available"].includes(status)) {
@@ -680,7 +686,7 @@ app.post("/admin/users/:uid/status", ...adminAuth, async (req, res) => {
   }
 });
 
-// SLOT MANAGEMENT - ADMIN AND USER USE SAME FIRESTORE DOCUMENT
+// ADMIN SLOT SETTINGS
 app.get("/admin/slots", ...adminAuth, async (req, res) => {
   try {
     const slots = await readGlobalSlots();
@@ -694,7 +700,6 @@ app.put("/admin/slots/:slot", ...adminAuth, async (req, res) => {
   try {
     let slot = clean(req.params.slot, 40);
 
-    // পুরোনো Admin HTML থেকে course এলে courseSale হিসেবে সেভ হবে
     if (slot === "course") slot = "courseSale";
 
     const status = clean(req.body.status, 20);
@@ -729,13 +734,133 @@ app.put("/admin/slots/:slot", ...adminAuth, async (req, res) => {
   }
 });
 
+// USER SLOT STATUS + PURCHASE INFORMATION
 app.get("/user/slots", ...userAuth, async (req, res) => {
   try {
-    // User Panel এখন Admin-এর একই global slotSettings/main পড়বে
-    const slots = await readGlobalSlots();
-    success(res, { slots });
+    const [globalSlots, userSnap] = await Promise.all([
+      readGlobalSlots(),
+      db.collection("users").doc(req.user.uid).get()
+    ]);
+
+    if (!userSnap.exists) {
+      throw new Error("User profile not found");
+    }
+
+    const userData = userSnap.data();
+    const ownedSlots = userData.slots || {};
+    const slots = {};
+
+    for (const name of SLOT_NAMES) {
+      const owned = ownedSlots[name] || {};
+      const purchased =
+        owned.purchased === true ||
+        owned.status === "active";
+
+      slots[name] = {
+        status: globalSlots[name].status,
+        purchased,
+        userStatus: purchased ? "active" : "inactive",
+        price: SLOT_PRICES[name] || 0
+      };
+    }
+
+    success(res, {
+      slots,
+      walletBalance: Number(userData.walletBalance || 0)
+    });
   } catch (e) {
     sendError(res, e, 500);
+  }
+});
+
+// BUY WORK SLOT
+app.post("/user/slots/:slot/purchase", ...userAuth, async (req, res) => {
+  try {
+    let slot = clean(req.params.slot, 40);
+
+    if (slot === "course") slot = "courseSale";
+
+    // Monthly Salary cannot be purchased
+    if (!Object.prototype.hasOwnProperty.call(SLOT_PRICES, slot)) {
+      throw new Error("This slot cannot be purchased");
+    }
+
+    const price = SLOT_PRICES[slot];
+    const userRef = db.collection("users").doc(req.user.uid);
+    const settingsRef = db.collection("slotSettings").doc("main");
+    const transactionRef = db.collection("transactions").doc();
+
+    let newBalance = 0;
+
+    await db.runTransaction(async tx => {
+      // Read all documents before writing
+      const [userSnap, settingsSnap] = await Promise.all([
+        tx.get(userRef),
+        tx.get(settingsRef)
+      ]);
+
+      if (!userSnap.exists) {
+        throw new Error("User profile not found");
+      }
+
+      const userData = userSnap.data();
+      const globalSlots = settingsSnap.exists
+        ? normalizeSlots(settingsSnap.data())
+        : DEFAULT_SLOTS;
+
+      if (globalSlots[slot].status !== "active") {
+        throw new Error("এই স্লটটি বর্তমানে কেনার জন্য চালু নেই");
+      }
+
+      const ownedSlots = userData.slots || {};
+      const existing = ownedSlots[slot] || {};
+
+      if (
+        existing.purchased === true ||
+        existing.status === "active"
+      ) {
+        throw new Error("আপনি এই স্লটটি ইতিমধ্যে কিনেছেন");
+      }
+
+      const balance = Number(userData.walletBalance || 0);
+
+      if (balance < price) {
+        throw new Error(
+          `পর্যাপ্ত ব্যালেন্স নেই। প্রয়োজন ৳${price}, আপনার ব্যালেন্স ৳${balance}`
+        );
+      }
+
+      newBalance = balance - price;
+
+      tx.update(userRef, {
+        walletBalance: newBalance,
+        [`slots.${slot}`]: {
+          status: "active",
+          purchased: true,
+          price,
+          purchasedAt: FieldValue.serverTimestamp()
+        }
+      });
+
+      tx.create(transactionRef, {
+        uid: req.user.uid,
+        type: "slot_purchase",
+        slot,
+        amount: price,
+        status: "approved",
+        description: `${slot} slot purchase`,
+        createdAt: FieldValue.serverTimestamp()
+      });
+    });
+
+    success(res, {
+      message: "স্লট সফলভাবে চালু হয়েছে",
+      slot,
+      price,
+      walletBalance: newBalance
+    });
+  } catch (e) {
+    sendError(res, e);
   }
 });
 

@@ -8,27 +8,6 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 const ADMIN_UID = "AeoMzbPn4LX6VNgaJ9AzFnZJN9W2";
-
-app.use(cors());
-app.use(express.json({ limit: "1mb" }));
-
-// Firebase Admin
-try {
-  const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-
-  if (!admin.apps.length && serviceAccount) {
-    admin.initializeApp({
-      credential: admin.credential.cert(JSON.parse(serviceAccount))
-    });
-    console.log("Firebase Admin initialized");
-  }
-} catch (e) {
-  console.error("Firebase initialization failed:", e.message);
-}
-
-const db = () => admin.firestore();
-const FieldValue = admin.firestore.FieldValue;
-
 const MIN_DEPOSIT = 100;
 const MIN_WITHDRAW = 120;
 
@@ -42,6 +21,28 @@ const methodNames = {
   upay: "উপায়"
 };
 
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
+
+// Firebase initialization
+try {
+  const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+  if (!admin.apps.length && serviceAccount) {
+    admin.initializeApp({
+      credential: admin.credential.cert(JSON.parse(serviceAccount))
+    });
+    console.log("Firebase Admin initialized");
+  } else if (!serviceAccount) {
+    console.error("FIREBASE_SERVICE_ACCOUNT_JSON is missing");
+  }
+} catch (e) {
+  console.error("Firebase initialization failed:", e.message);
+}
+
+const db = () => admin.firestore();
+const FV = admin.firestore.FieldValue;
+
 function checkFirebase(req, res, next) {
   if (!admin.apps.length) {
     return res.status(503).json({
@@ -52,7 +53,6 @@ function checkFirebase(req, res, next) {
   next();
 }
 
-// Firebase login verification
 async function verifyUser(req, res, next) {
   try {
     const header = req.headers.authorization || "";
@@ -69,9 +69,8 @@ async function verifyUser(req, res, next) {
 
     req.user = await admin.auth().verifyIdToken(token);
     next();
-
   } catch (e) {
-    return res.status(401).json({
+    res.status(401).json({
       success: false,
       error: "Invalid login token"
     });
@@ -93,6 +92,13 @@ function verifyAdmin(req, res, next) {
 const authUser = [checkFirebase, verifyUser];
 const authAdmin = [checkFirebase, verifyAdmin];
 
+function fail(res, error, status = 400) {
+  return res.status(status).json({
+    success: false,
+    error
+  });
+}
+
 function validAmount(amount, minimum) {
   return Number.isSafeInteger(amount) && amount >= minimum;
 }
@@ -103,36 +109,27 @@ function cleanText(value, max = 100) {
     : "";
 }
 
-function fail(res, error, status = 400) {
-  return res.status(status).json({
-    success: false,
-    error
-  });
-}
-
-// Default payment settings
 function defaultSettings() {
   return {
     depositMethods: {
-      bkash: {
-        enabled: false,
-        number: "",
-        type: "send_money"
-      },
-      nagad: {
-        enabled: false,
-        number: "",
-        type: "send_money"
-      }
+      bkash: { enabled: false, number: "", type: "send_money" },
+      nagad: { enabled: false, number: "", type: "send_money" }
     },
     withdrawalMethods: {
       bkash: { enabled: false },
       nagad: { enabled: false },
       rocket: { enabled: false },
       upay: { enabled: false }
-    },
-    updatedAt: FieldValue.serverTimestamp()
+    }
   };
+}
+
+function getSettingsRef() {
+  return db().collection("paymentSettings").doc("main");
+}
+
+function getLedgerRef(id) {
+  return db().collection("transactions").doc(id);
 }
 
 // Home
@@ -147,7 +144,7 @@ app.get("/health", (req, res) => {
   res.json({ status: "OK" });
 });
 
-// Admin check
+// Admin verification
 app.get("/admin/check", ...authAdmin, (req, res) => {
   res.json({
     success: true,
@@ -161,7 +158,7 @@ app.get("/admin/firebase-test", ...authAdmin, async (req, res) => {
     await db().collection("system").doc("connection").set({
       status: "connected",
       project: "DASH FREELANCER 2.0",
-      updatedAt: FieldValue.serverTimestamp()
+      updatedAt: FV.serverTimestamp()
     });
 
     res.json({
@@ -177,31 +174,29 @@ app.get("/admin/firebase-test", ...authAdmin, async (req, res) => {
 // PAYMENT SETTINGS
 // =====================================
 
-// User reads enabled payment methods
 app.get("/user/payment-settings", ...authUser, async (req, res) => {
   try {
-    const snap = await db()
-      .collection("paymentSettings")
-      .doc("main")
-      .get();
-
-    const settings = snap.exists
-      ? snap.data()
-      : defaultSettings();
+    const snap = await getSettingsRef().get();
+    const settings = snap.exists ? snap.data() : defaultSettings();
 
     const deposits = {};
     const withdrawals = {};
 
     for (const method of depositMethods) {
       const item = settings.depositMethods?.[method];
-      if (item?.enabled) deposits[method] = item;
+      if (item?.enabled && item.number) {
+        deposits[method] = {
+          enabled: true,
+          number: item.number,
+          type: item.type || "send_money"
+        };
+      }
     }
 
     for (const method of withdrawMethods) {
-      const item = settings.withdrawalMethods?.[method];
-      if (item?.enabled) withdrawals[method] = {
-        enabled: true
-      };
+      if (settings.withdrawalMethods?.[method]?.enabled) {
+        withdrawals[method] = { enabled: true };
+      }
     }
 
     res.json({
@@ -216,13 +211,9 @@ app.get("/user/payment-settings", ...authUser, async (req, res) => {
   }
 });
 
-// Admin reads all settings
 app.get("/admin/payment-settings", ...authAdmin, async (req, res) => {
   try {
-    const snap = await db()
-      .collection("paymentSettings")
-      .doc("main")
-      .get();
+    const snap = await getSettingsRef().get();
 
     res.json({
       success: true,
@@ -233,7 +224,6 @@ app.get("/admin/payment-settings", ...authAdmin, async (req, res) => {
   }
 });
 
-// Admin updates payment settings
 app.put("/admin/payment-settings", ...authAdmin, async (req, res) => {
   try {
     const input = req.body || {};
@@ -260,16 +250,15 @@ app.put("/admin/payment-settings", ...authAdmin, async (req, res) => {
     }
 
     for (const method of withdrawMethods) {
-      const item = input.withdrawalMethods?.[method] || {};
       withdrawals[method] = {
-        enabled: item.enabled === true
+        enabled: input.withdrawalMethods?.[method]?.enabled === true
       };
     }
 
-    await db().collection("paymentSettings").doc("main").set({
+    await getSettingsRef().set({
       depositMethods: deposits,
       withdrawalMethods: withdrawals,
-      updatedAt: FieldValue.serverTimestamp()
+      updatedAt: FV.serverTimestamp()
     });
 
     res.json({
@@ -282,7 +271,7 @@ app.put("/admin/payment-settings", ...authAdmin, async (req, res) => {
 });
 
 // =====================================
-// USER DEPOSIT REQUEST
+// USER DEPOSIT
 // =====================================
 
 app.post("/user/deposit", ...authUser, async (req, res) => {
@@ -305,35 +294,35 @@ app.post("/user/deposit", ...authUser, async (req, res) => {
       return fail(res, "Sender number and Transaction ID required");
     }
 
-    const settingsSnap = await db()
-      .collection("paymentSettings").doc("main").get();
-
-    const payment = settingsSnap.data()?.depositMethods?.[method];
-
-    if (!payment?.enabled || !payment.number) {
-      return fail(res, "This deposit method is unavailable");
-    }
-
-    const hash = crypto
-      .createHash("sha256")
+    const hash = crypto.createHash("sha256")
       .update(transactionId.toUpperCase())
       .digest("hex");
 
     const claimRef = db().collection("paymentTransactionClaims").doc(hash);
     const requestRef = db().collection("depositRequests").doc();
     const ledgerRef = db().collection("transactions").doc();
+    const settingsRef = getSettingsRef();
 
     await db().runTransaction(async tx => {
-      const claim = await tx.get(claimRef);
+      // All reads first
+      const claimSnap = await tx.get(claimRef);
+      const settingsSnap = await tx.get(settingsRef);
 
-      if (claim.exists) {
+      if (claimSnap.exists) {
         throw new Error("Transaction ID already used");
       }
 
+      const payment = settingsSnap.data()?.depositMethods?.[method];
+
+      if (!payment?.enabled || !payment.number) {
+        throw new Error("This deposit method is unavailable");
+      }
+
+      // Writes after reads
       tx.create(claimRef, {
         uid,
         requestId: requestRef.id,
-        createdAt: FieldValue.serverTimestamp()
+        createdAt: FV.serverTimestamp()
       });
 
       tx.create(requestRef, {
@@ -341,12 +330,13 @@ app.post("/user/deposit", ...authUser, async (req, res) => {
         amount,
         method,
         methodName: methodNames[method],
-        paymentType: payment.type,
+        paymentType: payment.type || "send_money",
         receiverNumber: payment.number,
         senderNumber,
         transactionId,
+        ledgerId: ledgerRef.id,
         status: "pending",
-        createdAt: FieldValue.serverTimestamp()
+        createdAt: FV.serverTimestamp()
       });
 
       tx.create(ledgerRef, {
@@ -355,7 +345,7 @@ app.post("/user/deposit", ...authUser, async (req, res) => {
         amount,
         requestId: requestRef.id,
         status: "pending",
-        createdAt: FieldValue.serverTimestamp()
+        createdAt: FV.serverTimestamp()
       });
     });
 
@@ -364,14 +354,14 @@ app.post("/user/deposit", ...authUser, async (req, res) => {
       message: "Deposit request submitted",
       requestId: requestRef.id
     });
-
   } catch (e) {
-    fail(res, e.message, e.message.includes("already used") ? 409 : 500);
+    const duplicate = e.message.includes("already used");
+    fail(res, e.message, duplicate ? 409 : 400);
   }
 });
 
 // =====================================
-// USER WITHDRAW REQUEST
+// USER WITHDRAW
 // =====================================
 
 app.post("/user/withdraw", ...authUser, async (req, res) => {
@@ -393,19 +383,19 @@ app.post("/user/withdraw", ...authUser, async (req, res) => {
       return fail(res, "Your payment number is required");
     }
 
-    const settingsSnap = await db()
-      .collection("paymentSettings").doc("main").get();
-
-    if (!settingsSnap.data()?.withdrawalMethods?.[method]?.enabled) {
-      return fail(res, "This withdrawal method is unavailable");
-    }
-
     const userRef = db().collection("users").doc(uid);
     const requestRef = db().collection("withdrawRequests").doc();
     const ledgerRef = db().collection("transactions").doc();
+    const settingsRef = getSettingsRef();
 
     await db().runTransaction(async tx => {
+      // All reads first
+      const settingsSnap = await tx.get(settingsRef);
       const userSnap = await tx.get(userRef);
+
+      if (!settingsSnap.data()?.withdrawalMethods?.[method]?.enabled) {
+        throw new Error("This withdrawal method is unavailable");
+      }
 
       if (!userSnap.exists) {
         throw new Error("User account not found");
@@ -413,11 +403,11 @@ app.post("/user/withdraw", ...authUser, async (req, res) => {
 
       const balance = Number(userSnap.data().walletBalance || 0);
 
-      if (balance < amount) {
+      if (!Number.isSafeInteger(balance) || balance < amount) {
         throw new Error("Insufficient wallet balance");
       }
 
-      // Reserve wallet amount immediately
+      // Writes after reads
       tx.update(userRef, {
         walletBalance: balance - amount
       });
@@ -428,8 +418,9 @@ app.post("/user/withdraw", ...authUser, async (req, res) => {
         method,
         methodName: methodNames[method],
         accountNumber,
+        ledgerId: ledgerRef.id,
         status: "pending",
-        createdAt: FieldValue.serverTimestamp()
+        createdAt: FV.serverTimestamp()
       });
 
       tx.create(ledgerRef, {
@@ -438,7 +429,7 @@ app.post("/user/withdraw", ...authUser, async (req, res) => {
         amount,
         requestId: requestRef.id,
         status: "pending",
-        createdAt: FieldValue.serverTimestamp()
+        createdAt: FV.serverTimestamp()
       });
     });
 
@@ -447,20 +438,18 @@ app.post("/user/withdraw", ...authUser, async (req, res) => {
       message: "Withdrawal request submitted",
       requestId: requestRef.id
     });
-
   } catch (e) {
     fail(res, e.message, 400);
   }
 });
 
 // =====================================
-// USER TRANSACTION HISTORY
+// USER HISTORY
 // =====================================
 
 app.get("/user/history", ...authUser, async (req, res) => {
   try {
-    const snap = await db()
-      .collection("transactions")
+    const snap = await db().collection("transactions")
       .where("uid", "==", req.user.uid)
       .limit(100)
       .get();
@@ -475,23 +464,19 @@ app.get("/user/history", ...authUser, async (req, res) => {
       (a.createdAt?.toMillis?.() || 0)
     );
 
-    res.json({
-      success: true,
-      history
-    });
+    res.json({ success: true, history });
   } catch (e) {
     fail(res, e.message, 500);
   }
 });
 
 // =====================================
-// ADMIN: VIEW REQUESTS
+// ADMIN REQUEST LISTS
 // =====================================
 
 app.get("/admin/deposits", ...authAdmin, async (req, res) => {
   try {
-    const snap = await db()
-      .collection("depositRequests")
+    const snap = await db().collection("depositRequests")
       .where("status", "==", "pending")
       .limit(100)
       .get();
@@ -507,8 +492,7 @@ app.get("/admin/deposits", ...authAdmin, async (req, res) => {
 
 app.get("/admin/withdrawals", ...authAdmin, async (req, res) => {
   try {
-    const snap = await db()
-      .collection("withdrawRequests")
+    const snap = await db().collection("withdrawRequests")
       .where("status", "==", "pending")
       .limit(100)
       .get();
@@ -523,10 +507,61 @@ app.get("/admin/withdrawals", ...authAdmin, async (req, res) => {
 });
 
 // =====================================
-// ADMIN: APPROVE / REJECT DEPOSIT
+// ADMIN APPROVE / REJECT DEPOSIT
 // =====================================
 
 app.post("/admin/deposits/:id/approve", ...authAdmin, async (req, res) => {
+  try {
+    const requestRef = db().collection("depositRequests").doc(req.params.id);
+
+    await db().runTransaction(async tx => {
+      // All reads first
+      const requestSnap = await tx.get(requestRef);
+
+      if (!requestSnap.exists) throw new Error("Deposit not found");
+
+      const data = requestSnap.data();
+
+      if (data.status !== "pending") {
+        throw new Error("Request already processed");
+      }
+
+      if (!Number.isSafeInteger(data.amount) || data.amount < MIN_DEPOSIT) {
+        throw new Error("Invalid deposit amount");
+      }
+
+      const userRef = db().collection("users").doc(data.uid);
+      const ledgerRef = getLedgerRef(data.ledgerId);
+
+      const userSnap = await tx.get(userRef);
+      const ledgerSnap = await tx.get(ledgerRef);
+
+      if (!userSnap.exists) throw new Error("User not found");
+      if (!ledgerSnap.exists) throw new Error("Transaction record not found");
+
+      const balance = Number(userSnap.data().walletBalance || 0);
+
+      // Writes after reads
+      tx.update(userRef, {
+        walletBalance: balance + data.amount
+      });
+
+      tx.update(requestRef, {
+        status: "approved",
+        processedAt: FV.serverTimestamp(),
+        processedBy: req.user.uid
+      });
+
+      tx.update(ledgerRef, { status: "approved" });
+    });
+
+    res.json({ success: true, message: "Deposit approved" });
+  } catch (e) {
+    fail(res, e.message, 400);
+  }
+});
+
+app.post("/admin/deposits/:id/reject", ...authAdmin, async (req, res) => {
   try {
     const requestRef = db().collection("depositRequests").doc(req.params.id);
 
@@ -541,66 +576,19 @@ app.post("/admin/deposits/:id/approve", ...authAdmin, async (req, res) => {
         throw new Error("Request already processed");
       }
 
-      const userRef = db().collection("users").doc(data.uid);
-      const userSnap = await tx.get(userRef);
+      const ledgerRef = getLedgerRef(data.ledgerId);
+      const ledgerSnap = await tx.get(ledgerRef);
 
-      if (!userSnap.exists) throw new Error("User not found");
-
-      const balance = Number(userSnap.data().walletBalance || 0);
-
-      tx.update(userRef, {
-        walletBalance: balance + data.amount
-      });
+      if (!ledgerSnap.exists) throw new Error("Transaction record not found");
 
       tx.update(requestRef, {
-        status: "approved",
-        processedAt: FieldValue.serverTimestamp(),
-        processedBy: req.user.uid
-      });
-
-      const ledgerSnap = await tx.get(
-        db().collection("transactions")
-          .where("requestId", "==", requestRef.id)
-      );
-
-      ledgerSnap.docs.forEach(d => {
-        tx.update(d.ref, { status: "approved" });
-      });
-    });
-
-    res.json({ success: true, message: "Deposit approved" });
-  } catch (e) {
-    fail(res, e.message, 400);
-  }
-});
-
-app.post("/admin/deposits/:id/reject", ...authAdmin, async (req, res) => {
-  try {
-    const ref = db().collection("depositRequests").doc(req.params.id);
-
-    await db().runTransaction(async tx => {
-      const snap = await tx.get(ref);
-
-      if (!snap.exists) throw new Error("Deposit not found");
-      if (snap.data().status !== "pending") {
-        throw new Error("Request already processed");
-      }
-
-      tx.update(ref, {
         status: "rejected",
-        processedAt: FieldValue.serverTimestamp(),
+        processedAt: FV.serverTimestamp(),
         processedBy: req.user.uid,
         rejectReason: cleanText(req.body.reason, 200)
       });
 
-      const ledger = await tx.get(
-        db().collection("transactions")
-          .where("requestId", "==", ref.id)
-      );
-
-      ledger.docs.forEach(d => {
-        tx.update(d.ref, { status: "rejected" });
-      });
+      tx.update(ledgerRef, { status: "rejected" });
     });
 
     res.json({ success: true, message: "Deposit rejected" });
@@ -610,35 +598,36 @@ app.post("/admin/deposits/:id/reject", ...authAdmin, async (req, res) => {
 });
 
 // =====================================
-// ADMIN: APPROVE / REJECT WITHDRAW
+// ADMIN APPROVE / REJECT WITHDRAW
 // =====================================
 
 app.post("/admin/withdrawals/:id/approve", ...authAdmin, async (req, res) => {
   try {
-    const ref = db().collection("withdrawRequests").doc(req.params.id);
+    const requestRef = db().collection("withdrawRequests").doc(req.params.id);
 
     await db().runTransaction(async tx => {
-      const snap = await tx.get(ref);
+      const requestSnap = await tx.get(requestRef);
 
-      if (!snap.exists) throw new Error("Withdrawal not found");
-      if (snap.data().status !== "pending") {
+      if (!requestSnap.exists) throw new Error("Withdrawal not found");
+
+      const data = requestSnap.data();
+
+      if (data.status !== "pending") {
         throw new Error("Request already processed");
       }
 
-      tx.update(ref, {
+      const ledgerRef = getLedgerRef(data.ledgerId);
+      const ledgerSnap = await tx.get(ledgerRef);
+
+      if (!ledgerSnap.exists) throw new Error("Transaction record not found");
+
+      tx.update(requestRef, {
         status: "approved",
-        processedAt: FieldValue.serverTimestamp(),
+        processedAt: FV.serverTimestamp(),
         processedBy: req.user.uid
       });
 
-      const ledger = await tx.get(
-        db().collection("transactions")
-          .where("requestId", "==", ref.id)
-      );
-
-      ledger.docs.forEach(d => {
-        tx.update(d.ref, { status: "approved" });
-      });
+      tx.update(ledgerRef, { status: "approved" });
     });
 
     res.json({ success: true, message: "Withdrawal approved" });
@@ -649,55 +638,60 @@ app.post("/admin/withdrawals/:id/approve", ...authAdmin, async (req, res) => {
 
 app.post("/admin/withdrawals/:id/reject", ...authAdmin, async (req, res) => {
   try {
-    const ref = db().collection("withdrawRequests").doc(req.params.id);
+    const requestRef = db().collection("withdrawRequests").doc(req.params.id);
 
     await db().runTransaction(async tx => {
-      const snap = await tx.get(ref);
+      // All reads first
+      const requestSnap = await tx.get(requestRef);
 
-      if (!snap.exists) throw new Error("Withdrawal not found");
+      if (!requestSnap.exists) throw new Error("Withdrawal not found");
 
-      const data = snap.data();
+      const data = requestSnap.data();
 
       if (data.status !== "pending") {
         throw new Error("Request already processed");
       }
 
+      if (!Number.isSafeInteger(data.amount) || data.amount < MIN_WITHDRAW) {
+        throw new Error("Invalid withdrawal amount");
+      }
+
       const userRef = db().collection("users").doc(data.uid);
+      const ledgerRef = getLedgerRef(data.ledgerId);
+
       const userSnap = await tx.get(userRef);
+      const ledgerSnap = await tx.get(ledgerRef);
 
       if (!userSnap.exists) throw new Error("User not found");
+      if (!ledgerSnap.exists) throw new Error("Transaction record not found");
 
       const balance = Number(userSnap.data().walletBalance || 0);
 
-      // Return reserved amount
+      // Writes after reads
       tx.update(userRef, {
         walletBalance: balance + data.amount
       });
 
-      tx.update(ref, {
+      tx.update(requestRef, {
         status: "rejected",
-        processedAt: FieldValue.serverTimestamp(),
+        processedAt: FV.serverTimestamp(),
         processedBy: req.user.uid,
         rejectReason: cleanText(req.body.reason, 200)
       });
 
-      const ledger = await tx.get(
-        db().collection("transactions")
-          .where("requestId", "==", ref.id)
-      );
-
-      ledger.docs.forEach(d => {
-        tx.update(d.ref, { status: "rejected" });
-      });
+      tx.update(ledgerRef, { status: "rejected" });
     });
 
-    res.json({ success: true, message: "Withdrawal rejected; balance refunded" });
+    res.json({
+      success: true,
+      message: "Withdrawal rejected; balance refunded"
+    });
   } catch (e) {
     fail(res, e.message, 400);
   }
 });
 
-// Start
+// Start server
 app.listen(PORT, () => {
   console.log("DASH FREELANCER 2.0 Backend running on port " + PORT);
 });

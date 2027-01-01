@@ -55,9 +55,7 @@ function requestData(snap) {
 async function verifyUser(req, res, next) {
   try {
     const header = req.headers.authorization || "";
-    const token = header.startsWith("Bearer ")
-      ? header.slice(7)
-      : "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
 
     if (!token) {
       return res.status(401).json({
@@ -99,8 +97,7 @@ async function logAdminAction(req, action, details = {}) {
 }
 
 async function getSettings() {
-  const ref = db.collection("paymentSettings").doc("main");
-  const snap = await ref.get();
+  const snap = await db.collection("paymentSettings").doc("main").get();
 
   if (snap.exists) return snap.data();
 
@@ -127,7 +124,6 @@ const SLOT_NAMES = [
   "monthlySalary"
 ];
 
-// Fixed prices: client cannot change these prices
 const SLOT_PRICES = {
   referral: 200,
   task: 100,
@@ -174,12 +170,42 @@ function normalizeSlots(data = {}) {
 }
 
 async function readGlobalSlots() {
-  const ref = db.collection("slotSettings").doc("main");
-  const snap = await ref.get();
+  const snap = await db.collection("slotSettings").doc("main").get();
+  return snap.exists ? normalizeSlots(snap.data()) : DEFAULT_SLOTS;
+}
 
-  if (!snap.exists) return DEFAULT_SLOTS;
+function ownsSlot(userData, slot) {
+  const owned = userData?.slots?.[slot] || {};
+  return owned.purchased === true || owned.status === "active";
+}
 
-  return normalizeSlots(snap.data());
+async function requireOwnedSlot(uid, slot) {
+  const snap = await db.collection("users").doc(uid).get();
+
+  if (!snap.exists) throw new Error("User profile not found");
+  if (!ownsSlot(snap.data(), slot)) {
+    throw new Error(`আগে ${slot} Slot কিনে Active করুন`);
+  }
+
+  return snap.data();
+}
+
+function makeReferralCode() {
+  return "DF" + crypto.randomBytes(5).toString("hex").toUpperCase();
+}
+
+async function createUniqueReferralCode(tx, uid) {
+  for (let i = 0; i < 10; i++) {
+    const code = makeReferralCode();
+    const ref = db.collection("referralCodes").doc(code);
+    const snap = await tx.get(ref);
+
+    if (!snap.exists) {
+      return { code, ref };
+    }
+  }
+
+  throw new Error("Referral Code তৈরি করা যায়নি। আবার চেষ্টা করুন।");
 }
 
 // BASIC
@@ -242,13 +268,80 @@ app.put("/admin/payment-settings", ...adminAuth, async (req, res) => {
   }
 });
 
+// REFERRAL: VALIDATE AND LOCK SPONSOR
+// User HTML registration-এর পর এই API দিয়ে Sponsor যুক্ত করবে।
+app.post("/user/referral/attach", ...userAuth, async (req, res) => {
+  try {
+    const code = clean(req.body.code, 30).toUpperCase();
+    if (!code) throw new Error("Sponsor Code লিখুন");
+
+    const userRef = db.collection("users").doc(req.user.uid);
+    const codeRef = db.collection("referralCodes").doc(code);
+
+    await db.runTransaction(async tx => {
+      const [userSnap, codeSnap] = await Promise.all([
+        tx.get(userRef),
+        tx.get(codeRef)
+      ]);
+
+      if (!userSnap.exists) throw new Error("User profile not found");
+      if (!codeSnap.exists) throw new Error("Sponsor Code সঠিক নয়");
+
+      const user = userSnap.data();
+      const sponsor = codeSnap.data();
+
+      if (user.sponsorUid || user.sponsorCode) {
+        throw new Error("Sponsor Code আগে থেকেই যুক্ত আছে");
+      }
+
+      if (!sponsor.uid || sponsor.uid === req.user.uid) {
+        throw new Error("নিজের Referral Code ব্যবহার করা যাবে না");
+      }
+
+      if (sponsor.active !== true) {
+        throw new Error("এই Referral Code বর্তমানে Active নয়");
+      }
+
+      const sponsorRef = db.collection("users").doc(sponsor.uid);
+      const sponsorSnap = await tx.get(sponsorRef);
+
+      if (!sponsorSnap.exists || !ownsSlot(sponsorSnap.data(), "referral")) {
+        throw new Error("Sponsor-এর Referral Slot Active নেই");
+      }
+
+      tx.update(userRef, {
+        sponsorCode: code,
+        sponsorUid: sponsor.uid,
+        sponsorLocked: true,
+        updatedAt: FieldValue.serverTimestamp()
+      });
+
+      tx.set(db.collection("teamMembers").doc(req.user.uid), {
+        uid: req.user.uid,
+        sponsorUid: sponsor.uid,
+        sponsorCode: code,
+        createdAt: FieldValue.serverTimestamp()
+      });
+    });
+
+    success(res, {
+      message: "Sponsor Code স্থায়ীভাবে যুক্ত হয়েছে"
+    });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
 // DEPOSIT
 app.post("/user/deposit", ...userAuth, async (req, res) => {
   try {
     const amount = validAmount(req.body.amount);
     const method = clean(req.body.method, 20).toLowerCase();
     const senderNumber = clean(req.body.senderNumber, 30);
-    const transactionId = clean(req.body.transactionId, 100);
+    const transactionId = clean(
+      req.body.transactionId || req.body.trxId,
+      100
+    );
 
     if (amount < MIN_DEPOSIT) throw new Error("Minimum deposit is ৳100");
     if (!["bkash", "nagad"].includes(method)) {
@@ -321,6 +414,7 @@ app.post("/user/withdraw", ...userAuth, async (req, res) => {
 
     const userRef = db.collection("users").doc(req.user.uid);
     const requestRef = db.collection("withdrawRequests").doc();
+    const transactionRef = db.collection("transactions").doc();
 
     await db.runTransaction(async tx => {
       const userSnap = await tx.get(userRef);
@@ -340,7 +434,7 @@ app.post("/user/withdraw", ...userAuth, async (req, res) => {
         createdAt: FieldValue.serverTimestamp()
       });
 
-      tx.create(db.collection("transactions").doc(), {
+      tx.create(transactionRef, {
         uid: req.user.uid,
         type: "withdrawal",
         amount,
@@ -689,8 +783,7 @@ app.post("/admin/users/:uid/status", ...adminAuth, async (req, res) => {
 // ADMIN SLOT SETTINGS
 app.get("/admin/slots", ...adminAuth, async (req, res) => {
   try {
-    const slots = await readGlobalSlots();
-    success(res, { slots });
+    success(res, { slots: await readGlobalSlots() });
   } catch (e) {
     sendError(res, e, 500);
   }
@@ -699,7 +792,6 @@ app.get("/admin/slots", ...adminAuth, async (req, res) => {
 app.put("/admin/slots/:slot", ...adminAuth, async (req, res) => {
   try {
     let slot = clean(req.params.slot, 40);
-
     if (slot === "course") slot = "courseSale";
 
     const status = clean(req.body.status, 20);
@@ -707,14 +799,11 @@ app.put("/admin/slots/:slot", ...adminAuth, async (req, res) => {
     if (!SLOT_NAMES.includes(slot)) {
       throw new Error("Invalid slot: " + slot);
     }
-
     if (!["active", "inactive", "comingSoon"].includes(status)) {
       throw new Error("Invalid slot status");
     }
 
-    const ref = db.collection("slotSettings").doc("main");
-
-    await ref.set({
+    await db.collection("slotSettings").doc("main").set({
       [slot]: {
         status,
         updatedAt: FieldValue.serverTimestamp()
@@ -723,18 +812,14 @@ app.put("/admin/slots/:slot", ...adminAuth, async (req, res) => {
       updatedBy: req.user.uid
     }, { merge: true });
 
-    await logAdminAction(req, "slot_status_changed", {
-      slot, status
-    });
-
-    const slots = await readGlobalSlots();
-    success(res, { slots });
+    await logAdminAction(req, "slot_status_changed", { slot, status });
+    success(res, { slots: await readGlobalSlots() });
   } catch (e) {
     sendError(res, e);
   }
 });
 
-// USER SLOT STATUS + PURCHASE INFORMATION
+// USER SLOT STATUS
 app.get("/user/slots", ...userAuth, async (req, res) => {
   try {
     const [globalSlots, userSnap] = await Promise.all([
@@ -742,9 +827,7 @@ app.get("/user/slots", ...userAuth, async (req, res) => {
       db.collection("users").doc(req.user.uid).get()
     ]);
 
-    if (!userSnap.exists) {
-      throw new Error("User profile not found");
-    }
+    if (!userSnap.exists) throw new Error("User profile not found");
 
     const userData = userSnap.data();
     const ownedSlots = userData.slots || {};
@@ -752,9 +835,7 @@ app.get("/user/slots", ...userAuth, async (req, res) => {
 
     for (const name of SLOT_NAMES) {
       const owned = ownedSlots[name] || {};
-      const purchased =
-        owned.purchased === true ||
-        owned.status === "active";
+      const purchased = ownsSlot(userData, name);
 
       slots[name] = {
         status: globalSlots[name].status,
@@ -766,7 +847,10 @@ app.get("/user/slots", ...userAuth, async (req, res) => {
 
     success(res, {
       slots,
-      walletBalance: Number(userData.walletBalance || 0)
+      walletBalance: Number(userData.walletBalance || 0),
+      referralCode: ownsSlot(userData, "referral")
+        ? userData.referralCode || ""
+        : ""
     });
   } catch (e) {
     sendError(res, e, 500);
@@ -777,10 +861,8 @@ app.get("/user/slots", ...userAuth, async (req, res) => {
 app.post("/user/slots/:slot/purchase", ...userAuth, async (req, res) => {
   try {
     let slot = clean(req.params.slot, 40);
-
     if (slot === "course") slot = "courseSale";
 
-    // Monthly Salary cannot be purchased
     if (!Object.prototype.hasOwnProperty.call(SLOT_PRICES, slot)) {
       throw new Error("This slot cannot be purchased");
     }
@@ -791,17 +873,15 @@ app.post("/user/slots/:slot/purchase", ...userAuth, async (req, res) => {
     const transactionRef = db.collection("transactions").doc();
 
     let newBalance = 0;
+    let createdCode = "";
 
     await db.runTransaction(async tx => {
-      // Read all documents before writing
       const [userSnap, settingsSnap] = await Promise.all([
         tx.get(userRef),
         tx.get(settingsRef)
       ]);
 
-      if (!userSnap.exists) {
-        throw new Error("User profile not found");
-      }
+      if (!userSnap.exists) throw new Error("User profile not found");
 
       const userData = userSnap.data();
       const globalSlots = settingsSnap.exists
@@ -812,18 +892,11 @@ app.post("/user/slots/:slot/purchase", ...userAuth, async (req, res) => {
         throw new Error("এই স্লটটি বর্তমানে কেনার জন্য চালু নেই");
       }
 
-      const ownedSlots = userData.slots || {};
-      const existing = ownedSlots[slot] || {};
-
-      if (
-        existing.purchased === true ||
-        existing.status === "active"
-      ) {
+      if (ownsSlot(userData, slot)) {
         throw new Error("আপনি এই স্লটটি ইতিমধ্যে কিনেছেন");
       }
 
       const balance = Number(userData.walletBalance || 0);
-
       if (balance < price) {
         throw new Error(
           `পর্যাপ্ত ব্যালেন্স নেই। প্রয়োজন ৳${price}, আপনার ব্যালেন্স ৳${balance}`
@@ -832,7 +905,7 @@ app.post("/user/slots/:slot/purchase", ...userAuth, async (req, res) => {
 
       newBalance = balance - price;
 
-      tx.update(userRef, {
+      const updates = {
         walletBalance: newBalance,
         [`slots.${slot}`]: {
           status: "active",
@@ -840,7 +913,30 @@ app.post("/user/slots/:slot/purchase", ...userAuth, async (req, res) => {
           price,
           purchasedAt: FieldValue.serverTimestamp()
         }
-      });
+      };
+
+      // Referral Slot কেনার সময়ই Referral Code তৈরি হবে।
+      if (slot === "referral") {
+        const { code, ref } = await createUniqueReferralCode(
+          tx,
+          req.user.uid
+        );
+
+        createdCode = code;
+
+        updates.referralCode = code;
+        updates.referralUnlocked = true;
+        updates.referralStatus = "active";
+
+        tx.create(ref, {
+          uid: req.user.uid,
+          code,
+          active: true,
+          createdAt: FieldValue.serverTimestamp()
+        });
+      }
+
+      tx.update(userRef, updates);
 
       tx.create(transactionRef, {
         uid: req.user.uid,
@@ -854,26 +950,32 @@ app.post("/user/slots/:slot/purchase", ...userAuth, async (req, res) => {
     });
 
     success(res, {
-      message: "স্লট সফলভাবে চালু হয়েছে",
+      message: slot === "referral"
+        ? "Referral Slot Active হয়েছে। আপনার Referral Code তৈরি হয়েছে।"
+        : "স্লট সফলভাবে চালু হয়েছে",
       slot,
       price,
-      walletBalance: newBalance
+      walletBalance: newBalance,
+      referralCode: createdCode
     });
   } catch (e) {
     sendError(res, e);
   }
 });
 
-// TASKS
+// TASKS - REQUIRE TASK SLOT
 app.get("/user/tasks", ...userAuth, async (req, res) => {
   try {
+    await requireOwnedSlot(req.user.uid, "task");
+
     const snap = await db.collection("tasks")
       .where("enabled", "==", true)
       .limit(100)
       .get();
+
     success(res, { tasks: snap.docs.map(requestData) });
   } catch (e) {
-    sendError(res, e, 500);
+    sendError(res, e);
   }
 });
 
@@ -935,16 +1037,19 @@ app.delete("/admin/tasks/:id", ...adminAuth, async (req, res) => {
   }
 });
 
-// BUSINESS PRODUCTS
+// BUSINESS PRODUCTS - REQUIRE BUSINESS SLOT
 app.get("/user/products", ...userAuth, async (req, res) => {
   try {
+    await requireOwnedSlot(req.user.uid, "business");
+
     const snap = await db.collection("products")
       .where("enabled", "==", true)
       .limit(100)
       .get();
+
     success(res, { products: snap.docs.map(requestData) });
   } catch (e) {
-    sendError(res, e, 500);
+    sendError(res, e);
   }
 });
 
@@ -1016,16 +1121,19 @@ app.delete("/admin/products/:id", ...adminAuth, async (req, res) => {
   }
 });
 
-// COURSES
+// COURSES - REQUIRE COURSE SALE SLOT
 app.get("/user/courses", ...userAuth, async (req, res) => {
   try {
+    await requireOwnedSlot(req.user.uid, "courseSale");
+
     const snap = await db.collection("courses")
       .where("enabled", "==", true)
       .limit(100)
       .get();
+
     success(res, { courses: snap.docs.map(requestData) });
   } catch (e) {
-    sendError(res, e, 500);
+    sendError(res, e);
   }
 });
 
